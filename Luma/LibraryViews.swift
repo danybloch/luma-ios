@@ -98,6 +98,111 @@ private struct LibraryAlphabetIndex: View {
     }
 }
 
+/// Grouping identities are case-insensitive and ignore incidental whitespace.
+/// The original metadata, track IDs and filenames remain untouched.
+struct LibraryAlbumIdentity: Hashable {
+    let artist: String
+    let title: String
+    let unlabelledImage: String?
+}
+
+private struct LibraryArtistGroup: Identifiable {
+    let id: String
+    let name: String
+    let count: Int
+}
+
+private struct LibraryAlbumGroup: Identifiable {
+    let id: LibraryAlbumIdentity
+    let title: String
+    let artist: String
+    let representative: Track
+    let tracks: [Track]
+
+    var subtitle: String {
+        if id.unlabelledImage != nil {
+            return artist + " · " + representative.title
+        }
+        return artist
+    }
+}
+
+private enum LibraryGrouping {
+    static func clean(_ name: String) -> String {
+        name.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            .precomposedStringWithCanonicalMapping
+    }
+
+    static func key(_ name: String) -> String {
+        clean(name).lowercased(with: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
+    }
+
+    static func artistName(_ name: String) -> String {
+        let value = clean(name)
+        return value.isEmpty ? "Unknown artist" : value
+    }
+
+    static func artistKey(_ name: String) -> String {
+        key(artistName(name))
+    }
+
+    static func albumName(_ name: String) -> String {
+        let value = clean(name)
+        return value.isEmpty ? "Imported audio" : value
+    }
+
+    static func albumIdentity(for track: Track) -> LibraryAlbumIdentity {
+        let name = key(albumName(track.album))
+        // Legacy CUE images with missing album titles must not all fall into
+        // one "Imported audio" album. Separate by their shared local audio file.
+        let hasNoTitle = name == "imported audio" || name == "unknown album"
+        let image = track.cueStart != nil && hasNoTitle ? track.filename : nil
+        return LibraryAlbumIdentity(artist: artistKey(track.albumGroupingArtist), title: name, unlabelledImage: image)
+    }
+
+    /// Display the most common spelling rather than arbitrarily lowercasing the artist.
+    static func preferredName(_ names: [String], fallback: String) -> String {
+        let variants = names.map { clean($0) }.filter { !$0.isEmpty }
+        let counts = Dictionary(grouping: variants, by: { $0 }).mapValues { $0.count }
+        return counts.keys.sorted { lhs, rhs in
+            let left = counts[lhs] ?? 0
+            let right = counts[rhs] ?? 0
+            if left != right { return left > right }
+            return LibraryAlphabet.precedes(lhs, rhs)
+        }.first ?? fallback
+    }
+
+    static func artists(in tracks: [Track]) -> [LibraryArtistGroup] {
+        Dictionary(grouping: tracks, by: { artistKey($0.artist) }).map { entry in
+            LibraryArtistGroup(id: entry.key,
+                               name: preferredName(entry.value.map { artistName($0.artist) }, fallback: "Unknown artist"),
+                               count: entry.value.count)
+        }.sorted { LibraryAlphabet.precedes($0.name, $1.name) }
+    }
+
+    static func albums(in tracks: [Track]) -> [LibraryAlbumGroup] {
+        Dictionary(grouping: tracks, by: { albumIdentity(for: $0) }).compactMap { entry -> LibraryAlbumGroup? in
+            let ordered = entry.value.sorted(by: Track.albumOrder)
+            guard let first = ordered.first else { return nil }
+            return LibraryAlbumGroup(
+                id: entry.key,
+                title: preferredName(ordered.map { albumName($0.album) }, fallback: "Imported audio"),
+                artist: preferredName(ordered.map { artistName($0.albumGroupingArtist) }, fallback: "Unknown artist"),
+                representative: first,
+                tracks: ordered
+            )
+        }.sorted { lhs, rhs in
+            if lhs.title != rhs.title { return LibraryAlphabet.precedes(lhs.title, rhs.title) }
+            if lhs.artist != rhs.artist { return LibraryAlphabet.precedes(lhs.artist, rhs.artist) }
+            if lhs.representative.title != rhs.representative.title {
+                return LibraryAlphabet.precedes(lhs.representative.title, rhs.representative.title)
+            }
+            return lhs.representative.id < rhs.representative.id
+        }
+    }
+}
+
 enum CollectionSource {
     case all, favorites, recent, album(String, String), artist(String)
     @MainActor func tracks(in player: MusicPlayer) -> [Track] {
@@ -105,8 +210,15 @@ enum CollectionSource {
         case .all: player.tracks
         case .favorites: player.favoriteTracks
         case .recent: player.recentTracks
-        case .album(let name, let artist): player.tracks.filter { $0.album == name && $0.albumGroupingArtist == artist }.sorted(by: Track.albumOrder)
-        case .artist(let name): player.tracks.filter { $0.artist == name }
+        case .album(let name, let artist):
+            player.tracks.filter {
+                LibraryGrouping.key(LibraryGrouping.albumName($0.album)) == LibraryGrouping.key(LibraryGrouping.albumName(name)) &&
+                LibraryGrouping.artistKey($0.albumGroupingArtist) == LibraryGrouping.artistKey(artist)
+            }.sorted(by: Track.albumOrder)
+        case .artist(let name):
+            LibraryGrouping.albums(in: player.tracks.filter {
+                LibraryGrouping.artistKey($0.artist) == LibraryGrouping.artistKey(name)
+            }).flatMap(\.tracks)
         }
     }
 }
@@ -139,19 +251,14 @@ struct LibraryView: View {
         return usesSongIndex ? LibraryAlphabet.groups(sorted, by: { $0.title }).flatMap(\.items) : sorted
     }
 
-    private var albums: [Track] {
-        var seen: Set<String> = []
-        return filteredLibrary.filter { seen.insert($0.albumKey).inserted }.sorted { lhs, rhs in
-            if lhs.album != rhs.album { return LibraryAlphabet.precedes(lhs.album, rhs.album) }
-            if lhs.albumGroupingArtist != rhs.albumGroupingArtist {
-                return LibraryAlphabet.precedes(lhs.albumGroupingArtist, rhs.albumGroupingArtist)
-            }
-            return lhs.albumKey < rhs.albumKey
-        }
+    private var albums: [LibraryAlbumGroup] {
+        LibraryGrouping.albums(in: filteredLibrary)
     }
 
-    private var artists: [String] {
-        Set(filteredLibrary.map(\.artist)).sorted(by: LibraryAlphabet.precedes)
+    private var artists: [LibraryArtistGroup] {
+        let visible = Set(filteredLibrary.map { LibraryGrouping.artistKey($0.artist) })
+        // Keep the same canonical name and count even when genre/year filters are active.
+        return LibraryGrouping.artists(in: player.tracks).filter { visible.contains($0.id) }
     }
 
     private func alphabetHeader(_ letter: String) -> some View {
@@ -188,14 +295,15 @@ struct LibraryView: View {
         }
     }
 
-    private func albumTile(_ album: Track) -> some View {
+    private func albumTile(_ album: LibraryAlbumGroup) -> some View {
         NavigationLink {
-            TrackCollectionView(title: album.album, subtitle: album.albumGroupingArtist, source: .album(album.album, album.albumGroupingArtist), showPlayer: $showPlayer)
+            TrackCollectionView(title: album.title, subtitle: album.subtitle, source: .album(album.title, album.artist),
+                                showPlayer: $showPlayer, albumIdentity: album.id)
         } label: {
             VStack(alignment: .leading, spacing: 8) {
-                TrackArtwork(track: album).aspectRatio(1, contentMode: .fit).clipShape(.rect(cornerRadius: 14))
-                Text(album.album).font(.subheadline.weight(.medium)).lineLimit(1)
-                Text(album.albumGroupingArtist).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+                TrackArtwork(track: album.representative).aspectRatio(1, contentMode: .fit).clipShape(.rect(cornerRadius: 14))
+                Text(album.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                Text(album.subtitle).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
             }
         }.buttonStyle(.plain)
     }
@@ -220,9 +328,8 @@ struct LibraryView: View {
         let hasSongs = section == .songs || section == .favorites
         let displayedSongs = hasSongs ? visibleTracks : []
         let songGroups = usesSongIndex ? LibraryAlphabet.groups(displayedSongs, by: { $0.title }) : []
-        let albumGroups = section == .albums ? LibraryAlphabet.groups(albums, by: { $0.album }) : []
-        let artistGroups = section == .artists ? LibraryAlphabet.groups(artists, by: { $0 }) : []
-        let artistCounts = section == .artists ? Dictionary(grouping: player.tracks, by: \.artist).mapValues { $0.count } : [:]
+        let albumGroups = section == .albums ? LibraryAlphabet.groups(albums, by: { $0.title }) : []
+        let artistGroups = section == .artists ? LibraryAlphabet.groups(artists, by: { $0.name }) : []
         let indexLetters = Set(songGroups.map(\.letter) + albumGroups.map(\.letter) + artistGroups.map(\.letter))
 
         NavigationStack {
@@ -317,8 +424,8 @@ struct LibraryView: View {
                                     }
                                     ForEach(artistGroups) { group in
                                         alphabetHeader(group.letter)
-                                        ForEach(group.items, id: \.self) { artist in
-                                            artistRow(artist, count: artistCounts[artist] ?? 0)
+                                        ForEach(group.items) { artist in
+                                            artistRow(artist.name, count: artist.count)
                                         }
                                     }
                                 }
@@ -417,17 +524,86 @@ struct TrackCollectionView: View {
     let subtitle: String
     let source: CollectionSource
     @Binding var showPlayer: Bool
-    private var tracks: [Track] { source.tracks(in: player) }
+    var albumIdentity: LibraryAlbumIdentity? = nil
+    var showsArtistAlbums = true
+
+    private var tracks: [Track] {
+        if let albumIdentity {
+            return player.tracks.filter { LibraryGrouping.albumIdentity(for: $0) == albumIdentity }
+                .sorted(by: Track.albumOrder)
+        }
+        return source.tracks(in: player)
+    }
+
+    private var isArtistOverview: Bool {
+        if case .artist = source { return showsArtistAlbums }
+        return false
+    }
+
+    private func albumRow(_ album: LibraryAlbumGroup) -> some View {
+        NavigationLink {
+            TrackCollectionView(title: album.title, subtitle: album.subtitle, source: .album(album.title, album.artist),
+                                showPlayer: $showPlayer, albumIdentity: album.id)
+        } label: {
+            HStack(spacing: 14) {
+                TrackArtwork(track: album.representative)
+                    .frame(width: 68, height: 68)
+                    .clipShape(.rect(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(album.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                    if album.id.unlabelledImage != nil {
+                        Text(album.representative.title).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+                    }
+                    Text("\(album.tracks.count) \(album.tracks.count == 1 ? "track" : "tracks")")
+                        .font(.caption).foregroundStyle(Theme.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.secondary)
+            }
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
     var body: some View {
+        let collection = tracks
+        let albums = isArtistOverview ? LibraryGrouping.albums(in: collection) : []
+
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                if let track = tracks.first { TrackArtwork(track: track).frame(width: 170, height: 170).clipShape(.rect(cornerRadius: 20)).frame(maxWidth: .infinity).padding(.vertical, 12) }
+                if let track = collection.first { TrackArtwork(track: track).frame(width: 170, height: 170).clipShape(.rect(cornerRadius: 20)).frame(maxWidth: .infinity).padding(.vertical, 12) }
                 Text(title).font(.system(size: 32, design: .serif))
                 if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(Theme.secondary) }
-                Text("\(tracks.count) tracks · \(formattedTime(tracks.compactMap(\.length).reduce(0, +)))").font(.caption).foregroundStyle(Theme.secondary)
-                CollectionControls(tracks: tracks, title: title)
-                if tracks.isEmpty { ContentUnavailableView("No songs", systemImage: "music.note", description: Text("No songs in this collection.")) }
-                ForEach(tracks) { track in TrackRow(track: track) { player.select(track, within: tracks, named: title); showPlayer = true } }
+                if isArtistOverview {
+                    Text("\(albums.count) \(albums.count == 1 ? "album" : "albums") · \(collection.count) \(collection.count == 1 ? "track" : "tracks")")
+                        .font(.caption).foregroundStyle(Theme.secondary)
+                } else {
+                    Text("\(collection.count) tracks · \(formattedTime(collection.compactMap(\.length).reduce(0, +)))")
+                        .font(.caption).foregroundStyle(Theme.secondary)
+                }
+                CollectionControls(tracks: collection, title: title)
+                if collection.isEmpty {
+                    ContentUnavailableView("No songs", systemImage: "music.note", description: Text("No songs in this collection."))
+                } else if isArtistOverview {
+                    NavigationLink {
+                        TrackCollectionView(title: "All songs", subtitle: title, source: source,
+                                            showPlayer: $showPlayer, showsArtistAlbums: false)
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "music.note.list")
+                                .font(.title2).frame(width: 68, height: 52)
+                                .background(.white.opacity(0.06), in: .rect(cornerRadius: 10))
+                            Text("All songs").font(.subheadline.weight(.medium))
+                            Spacer()
+                            Text("\(collection.count)").font(.caption).foregroundStyle(Theme.secondary)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.secondary)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    ForEach(albums) { album in albumRow(album) }
+                } else {
+                    ForEach(collection) { track in
+                        TrackRow(track: track) { player.select(track, within: collection, named: title); showPlayer = true }
+                    }
+                }
             }.padding(24).frame(maxWidth: 600).frame(maxWidth: .infinity)
         }.background { AppBackground() }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
     }
