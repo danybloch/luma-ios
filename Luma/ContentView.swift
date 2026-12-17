@@ -31,66 +31,68 @@ struct ContentView: View {
         .onChange(of: player.tracks.isEmpty) { _, empty in if empty { showPlayer = false } }
         .fullScreenCover(isPresented: $showPlayer) { NowPlayingView() }
         
-.fileImporter(
-    isPresented: $showImport,
-    allowedContentTypes: [.audio, .folder],
-    allowsMultipleSelection: true
-) { result in
-    switch result {
-    case .success(let selectedURLs):
-        Task {
-            var audioURLs: [URL] = []
-            var scopedFolders: [URL] = []
+        .fileImporter(
+            isPresented: $showImport,
+            allowedContentTypes: [.audio, .folder, UTType(filenameExtension: "cue") ?? .data],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let selectedURLs):
+                Task {
+                    var audioURLs: [URL] = []
+                    var cueURLs: [URL] = []
+                    var scopedURLs: [URL] = []
+                    var seen = Set<URL>()
 
-            for url in selectedURLs {
-                let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
-
-                if values?.isDirectory == true {
-                    guard url.startAccessingSecurityScopedResource() else {
-                        continue
+                    defer {
+                        for url in scopedURLs { url.stopAccessingSecurityScopedResource() }
                     }
 
-                    scopedFolders.append(url)
-
-                    if let enumerator = FileManager.default.enumerator(
-                        at: url,
-                        includingPropertiesForKeys: [.isRegularFileKey, .contentTypeKey],
-                        options: [.skipsHiddenFiles]
-                    ) {
-                        for case let fileURL as URL in enumerator {
-                            let fileValues = try? fileURL.resourceValues(
-                                forKeys: [.isRegularFileKey, .contentTypeKey]
-                            )
-
-                            if fileValues?.isRegularFile == true,
-                               fileValues?.contentType?.conforms(to: .audio) == true {
-                                audioURLs.append(fileURL)
+                    func collect(_ url: URL) {
+                        guard seen.insert(url.standardizedFileURL).inserted else { return }
+                        if url.pathExtension.lowercased() == "cue" {
+                            cueURLs.append(url)
+                        } else {
+                            let values = try? url.resourceValues(forKeys: [.contentTypeKey])
+                            if values?.contentType?.conforms(to: .audio) == true ||
+                                ["flac", "mp3", "m4a", "wav", "aif", "aiff", "aac", "caf"].contains(url.pathExtension.lowercased()) {
+                                audioURLs.append(url)
                             }
                         }
                     }
-                } else {
-                    audioURLs.append(url)
+
+                    for url in selectedURLs {
+                        if url.startAccessingSecurityScopedResource() { scopedURLs.append(url) }
+                        let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+                        if values?.isDirectory == true {
+                            if let enumerator = FileManager.default.enumerator(
+                                at: url,
+                                includingPropertiesForKeys: [.isRegularFileKey, .contentTypeKey],
+                                options: [.skipsHiddenFiles]
+                            ) {
+                                for case let fileURL as URL in enumerator {
+                                    if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                                        collect(fileURL)
+                                    }
+                                }
+                            }
+                        } else {
+                            collect(url)
+                        }
+                    }
+
+                    guard !audioURLs.isEmpty else {
+                        player.error = cueURLs.isEmpty
+                            ? "No supported audio files found in the selection."
+                            : "Choose the album folder, or select both the CUE and its audio file."
+                        return
+                    }
+                    await player.importFiles(audioURLs, cueURLs: cueURLs)
                 }
+            case .failure(let error):
+                player.error = error.localizedDescription
             }
-
-            defer {
-                for folder in scopedFolders {
-                    folder.stopAccessingSecurityScopedResource()
-                }
-            }
-
-            guard !audioURLs.isEmpty else {
-                player.error = "No supported audio files found in the selection."
-                return
-            }
-
-            await player.importFiles(audioURLs)
         }
-
-    case .failure(let error):
-        player.error = error.localizedDescription
-    }
-}
         .modifier(PlayerFeedback(active: !showPlayer))
     }
 }
@@ -175,7 +177,7 @@ struct TrackRow: View {
                 Button("Add to playlist", systemImage: "text.badge.plus") { showPlaylistPicker = true }
                 Button("Lyrics", systemImage: "music.note") { showLyrics = true }
                 Button("Track details", systemImage: "info.circle") { showInfo = true }
-                if let url = player.url(for: track) { ShareLink(item: url) { Label("Share audio file", systemImage: "square.and.arrow.up") } }
+                if let url = player.url(for: track) { ShareLink(item: url) { Label(track.cueStart == nil ? "Share audio file" : "Share source album file", systemImage: "square.and.arrow.up") } }
                 if track.isImported {
                     Divider()
                     Button("Remove from library", systemImage: "trash", role: .destructive) { confirmRemoval = true }
@@ -188,7 +190,7 @@ struct TrackRow: View {
         .sheet(isPresented: $showInfo) { TrackInfoView(track: track) }
         .confirmationDialog("Remove \(track.title)?", isPresented: $confirmRemoval, titleVisibility: .visible) {
             Button("Remove from library", role: .destructive) { player.removeImportedTrack(track) }
-        } message: { Text("This removes Luma’s copy, saved lyrics, and playlist entries. Your original file stays in Files.") }
+        } message: { Text("This removes the song, saved lyrics, and playlist entries. A shared album file stays until its last song is removed. Your original file stays in Files.") }
     }
 }
 
@@ -250,3 +252,4 @@ struct PlayerFeedback: ViewModifier {
             }
     }
 }
+
