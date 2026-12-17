@@ -11,6 +11,7 @@ final class GaplessScheduler {
     func cancel() { player?.stop(); player = nil; trackID = nil; scheduledTime = nil }
 
     func schedule(_ track: Track, url: URL, after current: AVAudioPlayer, volume: Float, rate: Float, endTime: TimeInterval? = nil) {
+        guard track.cueStart == nil else { cancel(); return }
         if trackID == track.id, let player { player.volume = volume; return }
         cancel()
         guard current.isPlaying, current.duration - current.currentTime > 0.15,
