@@ -51,6 +51,16 @@ struct FLACMetadata: Sendable {
                 }
             }
         }
+        if track.cueStart != nil {
+            // CUE defines individual song metadata; FLAC tags describe the whole image.
+            result.title = track.title
+            result.artist = track.artist
+            result.album = track.album
+            result.albumArtist = track.albumArtist
+            result.trackNumber = track.trackNumber
+            result.replayGainTrackDB = nil
+            result.replayGainTrackPeak = nil
+        }
         result.flacMetadataVersion = Self.version
         return result
     }
