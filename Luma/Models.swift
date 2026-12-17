@@ -9,6 +9,8 @@ struct Track: Identifiable, Codable, Equatable, Sendable {
     var filename: String
     var isImported = false
     var length: TimeInterval? = nil
+    var cueStart: TimeInterval? = nil
+    var cueEnd: TimeInterval? = nil
     var addedAt: Date? = nil
     var artworkFilename: String? = nil
     var albumArtist: String? = nil
