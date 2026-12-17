@@ -31,7 +31,22 @@ struct LibraryBackup: Codable {
             } else {
                 candidates = tracks.filter { $0.id == old.id || ($0.title == old.title && $0.artist == old.artist && $0.album == old.album && abs(($0.length ?? 0) - (old.length ?? 0)) < 1) }
             }
-            if candidates.count == 1 { result[old.id] = candidates[0].id }
+            // All songs in a CUE image share the same physical content hash.
+            let matching = candidates.filter { candidate in
+                switch (old.cueStart, candidate.cueStart) {
+                case (nil, nil): return true
+                case let (start?, other?):
+                    guard let end = old.cueEnd, let otherEnd = candidate.cueEnd else { return false }
+                    return abs(start - other) < 0.001 && abs(end - otherEnd) < 0.05
+                        && old.trackNumber == candidate.trackNumber
+                default: return false
+                }
+            }
+            if let identical = matching.first(where: { $0.id == old.id }) {
+                result[old.id] = identical.id
+            } else if matching.count == 1 {
+                result[old.id] = matching[0].id
+            }
         }
         return result
     }
@@ -48,6 +63,13 @@ struct LibraryBackup: Codable {
                 guard let hash = try? AudioFileIdentity.hash(url), old.contentHash == nil || hash == old.contentHash,
                       let decoder = try? AVAudioPlayer(contentsOf: url), decoder.duration > 0 else { return nil }
                 var track = old; track.contentHash = hash
+                if let start = track.cueStart {
+                    guard let end = track.cueEnd, start.isFinite, end.isFinite,
+                          start >= 0, start < end, end <= decoder.duration + 0.05 else { return nil }
+                    track.cueEnd = min(end, decoder.duration)
+                    track.length = min(end, decoder.duration) - start
+                    guard (track.length ?? 0) > 0 else { return nil }
+                } else if track.cueEnd != nil { return nil }
                 if let image = track.artworkFilename, image != URL(fileURLWithPath: image).lastPathComponent { track.artworkFilename = nil }
                 return track
             }
@@ -127,3 +149,4 @@ struct LibraryBackupView: View {
         }
     }
 }
+
