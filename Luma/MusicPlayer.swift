@@ -15,6 +15,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     private(set) var favorites: Set<String> = []
     private(set) var playlists: [Playlist] = []
     private(set) var lyrics: [String: String] = [:]
+    private(set) var autoDownloadLyrics = false
     private(set) var recentIDs: [String] = []
     private(set) var queue: [QueueEntry] = []
     private(set) var contextName = "All music"
@@ -64,18 +65,28 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var artworkTask: Task<Void, Never>?
     @ObservationIgnored private var accountingPosition: TimeInterval = 0
     @ObservationIgnored private var refreshingFLACMetadata = false
+    @ObservationIgnored private let automaticLyricsClient: any LyricsSearching
+    @ObservationIgnored private var automaticLyricsTask: Task<Void, Never>?
+    @ObservationIgnored private var lyricsRetryAt: [String: Date] = [:]
+    @ObservationIgnored private var lyricsServiceRetryAt = Date.distantPast
+    @ObservationIgnored private var autoLyricsExcludedIDs: Set<String> = []
+    @ObservationIgnored private var manualLyricsLookupActive = false
 
     nonisolated static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
     var recentTracks: [Track] { recentIDs.compactMap(track) }
     var favoriteTracks: [Track] { tracks.filter { favorites.contains($0.id) } }
     var contextTracks: [Track] { contextIDs.compactMap(track) }
 
-    init(defaults: UserDefaults = .standard, documentsURL: URL = MusicPlayer.documents, systemIntegration: Bool = true) {
+    init(defaults: UserDefaults = .standard, documentsURL: URL = MusicPlayer.documents, systemIntegration: Bool = true,
+         lyricsClient: any LyricsSearching = LumaLyricsService.shared) {
+        self.automaticLyricsClient = lyricsClient
         self.repository = LibraryRepository(documents: documentsURL)
         self.defaults = defaults
         self.documentsURL = documentsURL
         self.useSystemIntegration = systemIntegration
         super.init()
+        autoDownloadLyrics = defaults.bool(forKey: "luma.autoDownloadLyrics")
+        autoLyricsExcludedIDs = Set(defaults.stringArray(forKey: "luma.autoLyricsExcludedIDs") ?? [])
         try? FileManager.default.createDirectory(at: documentsURL, withIntermediateDirectories: true)
         var saved: LibraryState?
         do {
@@ -131,6 +142,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     isolated deinit {
+        automaticLyricsTask?.cancel()
         artworkTask?.cancel()
         ticker?.invalidate()
         cueBoundaryTimer?.invalidate()
@@ -230,6 +242,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         recentIDs = Array(recentIDs.prefix(50))
         updateNowPlaying()
         persist()
+        scheduleAutomaticLyrics()
         return true
     }
 
@@ -306,6 +319,8 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
             self.error = "This track couldn’t be opened. Try importing a supported audio file."
         }
         updateNowPlaying()
+        // Ordinary gapless transitions can already be playing without calling play().
+        scheduleAutomaticLyrics()
     }
 
     func select(_ track: Track, within collection: [Track]? = nil, named name: String = "All music") {
@@ -360,6 +375,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
                 recentIDs = Array(recentIDs.prefix(50))
             }
             updateNowPlaying(); persist()
+            scheduleAutomaticLyrics()
         } catch { self.error = "Audio playback couldn’t start. Please try again." }
     }
 
@@ -495,8 +511,119 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
 
     func setLyrics(_ text: String, for track: Track) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { lyrics.removeValue(forKey: track.id) } else { lyrics[track.id] = text }
+        if text.isEmpty {
+            lyrics.removeValue(forKey: track.id)
+            // Respect an explicit deletion; a later manual save re-enables this song.
+            autoLyricsExcludedIDs.insert(track.id)
+        } else {
+            lyrics[track.id] = text
+            autoLyricsExcludedIDs.remove(track.id)
+        }
+        defaults.set(Array(autoLyricsExcludedIDs), forKey: "luma.autoLyricsExcludedIDs")
         persist()
+    }
+
+    func setAutoDownloadLyrics(_ enabled: Bool) {
+        autoDownloadLyrics = enabled
+        defaults.set(enabled, forKey: "luma.autoDownloadLyrics")
+        if enabled { scheduleAutomaticLyrics() }
+        else { automaticLyricsTask?.cancel() }
+    }
+
+    /// Keep automatic requests out of the manual search sheet. Both features
+    /// use the same rate-limited LRCLIB client.
+    func setManualLyricsLookupActive(_ active: Bool) {
+        manualLyricsLookupActive = active
+        if active { automaticLyricsTask?.cancel() }
+        else { scheduleAutomaticLyrics() }
+    }
+
+    private func scheduleAutomaticLyrics() {
+        guard ready, !storageLocked, autoDownloadLyrics, isPlaying,
+              !manualLyricsLookupActive, automaticLyricsTask == nil,
+              !current.id.isEmpty, lyrics[current.id]?.isEmpty != false,
+              !autoLyricsExcludedIDs.contains(current.id) else { return }
+        let now = Date()
+        guard now >= lyricsServiceRetryAt,
+              now >= (lyricsRetryAt[current.id] ?? .distantPast),
+              let query = AutomaticLyricsMatcher.query(for: current, duration: duration) else { return }
+        let track = current
+        automaticLyricsTask = Task { [weak self] in
+            guard let self else { return }
+            await self.downloadAutomaticLyrics(for: track, query: query)
+        }
+    }
+
+    private func downloadAutomaticLyrics(for song: Track, query: LyricsQuery) async {
+        defer {
+            automaticLyricsTask = nil
+            // If a different song started while this request was running, only
+            // consider the currently playing song, never a backlog of skips.
+            scheduleAutomaticLyrics()
+        }
+        do {
+            // Do not hit LRCLIB for every song during rapid manual skipping.
+            try await Task.sleep(for: .milliseconds(900))
+            try Task.checkCancellation()
+            guard autoDownloadLyrics, !manualLyricsLookupActive, !storageLocked,
+                  isPlaying, current.id == song.id,
+                  lyrics[song.id]?.isEmpty != false,
+                  !autoLyricsExcludedIDs.contains(song.id) else { return }
+
+            lyricsRetryAt[song.id] = Date().addingTimeInterval(60)
+            let matches = try await automaticLyricsClient.search(query)
+            try Task.checkCancellation()
+            var text = AutomaticLyricsMatcher.bestText(in: matches, for: query)
+
+            // Some releases use a slightly different album title in LRCLIB.
+            // Retry at most once without the album; the same strict matcher
+            // still verifies title, artist and duration against the original query.
+            if text == nil, !query.album.isEmpty,
+               autoDownloadLyrics, !manualLyricsLookupActive,
+               current.id == song.id, isPlaying,
+               lyrics[song.id]?.isEmpty != false,
+               !autoLyricsExcludedIDs.contains(song.id) {
+                var relaxedQuery = query
+                relaxedQuery.album = ""
+                let otherMatches = try await automaticLyricsClient.search(relaxedQuery)
+                try Task.checkCancellation()
+                text = AutomaticLyricsMatcher.bestText(in: otherMatches, for: query)
+            }
+
+            guard autoDownloadLyrics, !manualLyricsLookupActive, !storageLocked,
+                  let stillPresent = track(song.id),
+                  stillPresent.title == song.title, stillPresent.artist == song.artist,
+                  stillPresent.album == song.album,
+                  lyrics[song.id]?.isEmpty != false,
+                  !autoLyricsExcludedIDs.contains(song.id) else { return }
+            if let text {
+                // A manual editor or lookup may have saved lyrics during the
+                // request. The guard above prevents replacing that text.
+                lyrics[song.id] = text
+                lyricsRetryAt.removeValue(forKey: song.id)
+                persist()
+            } else {
+                // A no-match result is not an error. Avoid repeatedly querying it.
+                lyricsRetryAt[song.id] = Date().addingTimeInterval(6 * 60 * 60)
+            }
+        } catch is CancellationError {
+            // Disabled, or the listener opened the manual search UI.
+        } catch let error as LyricsSearchError {
+            let retry: Date
+            switch error {
+            case .retryLater(let date): retry = max(date, Date().addingTimeInterval(3))
+            case .busy: retry = Date().addingTimeInterval(5)
+            case .configuration: retry = Date().addingTimeInterval(60 * 60)
+            default: retry = Date().addingTimeInterval(60)
+            }
+            lyricsServiceRetryAt = retry
+            lyricsRetryAt[song.id] = retry
+        } catch {
+            let retry = Date().addingTimeInterval(60)
+            lyricsServiceRetryAt = retry
+            lyricsRetryAt[song.id] = retry
+        }
+        // Automatic failures are deliberately silent; playback continues.
     }
     func importLyrics(_ url: URL, for track: Track) {
         let access = url.startAccessingSecurityScopedResource()
@@ -521,6 +648,8 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         guard isPlaying else { return }
         accountPlayback(at: now)
         elapsed = relativePosition(audio)
+        // Also catches a retry after a service cooldown and any resumed playback.
+        scheduleAutomaticLyrics()
         if now.timeIntervalSince(lastSaved) > 5 { persist(); lastSaved = now }
     }
 
@@ -571,6 +700,9 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
             tracks.removeAll { removed.contains($0.id) }
             favorites.subtract(removed)
             lyrics = lyrics.filter { !removed.contains($0.key) }
+            autoLyricsExcludedIDs.subtract(removed)
+            for id in removed { lyricsRetryAt.removeValue(forKey: id) }
+            defaults.set(Array(autoLyricsExcludedIDs), forKey: "luma.autoLyricsExcludedIDs")
             recentIDs.removeAll { removed.contains($0) }
             contextIDs.removeAll { removed.contains($0) }
             history.removeAll { removed.contains($0) }
@@ -1049,5 +1181,59 @@ private struct CueSheet: Sendable {
             result.append(track)
         }
         return result
+    }
+}
+
+
+// One LRCLIB actor for the app's manual picker and automatic downloads.
+enum LumaLyricsService {
+    nonisolated static let shared: any LyricsSearching = LRCLIBClient()
+}
+
+/// Conservative automatic result selection. The manual search UI remains
+/// unrestricted so the listener can choose versions that do not match exactly.
+private enum AutomaticLyricsMatcher {
+    private nonisolated static func normalized(_ value: String) -> String {
+        value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .lowercased(with: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
+    }
+
+    nonisolated static func query(for track: Track, duration: TimeInterval) -> LyricsQuery? {
+        let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !artist.isEmpty, normalized(artist) != "unknown artist",
+              duration.isFinite, duration > 0 else { return nil }
+        let album = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let knownAlbum = ["imported audio", "unknown album"].contains(normalized(album)) ? "" : album
+        // The supplied duration is the currently prepared song's duration, not
+        // the length of the shared physical file when playing CUE songs.
+        return LyricsQuery(title: title, artist: artist, album: knownAlbum, duration: duration)
+    }
+
+    nonisolated static func bestText(in matches: [LyricsMatch], for query: LyricsQuery) -> String? {
+        guard let duration = query.duration, duration.isFinite, duration > 0 else { return nil }
+        let title = normalized(query.title)
+        let artist = normalized(query.artist)
+        let album = normalized(query.album)
+        let candidates = matches.compactMap { match -> (text: String, album: Bool, synced: Bool, difference: Double, id: Int)? in
+            guard normalized(match.trackName) == title, normalized(match.artistName) == artist,
+                  match.duration.isFinite, match.duration > 0,
+                  let text = match.text else { return nil }
+            let difference = abs(match.duration - duration)
+            let albumMatches = !album.isEmpty && normalized(match.albumName) == album
+            // Require a tighter tolerance if the album is unknown or different.
+            guard difference <= (albumMatches ? 3 : 2) else { return nil }
+            return (text: text, album: albumMatches, synced: match.isSynchronized, difference: difference, id: match.id)
+        }
+        return candidates.sorted { lhs, rhs in
+            if lhs.album != rhs.album { return lhs.album }
+            if lhs.synced != rhs.synced { return lhs.synced }
+            if lhs.difference != rhs.difference { return lhs.difference < rhs.difference }
+            return lhs.id < rhs.id
+        }.first?.text
     }
 }
