@@ -53,6 +53,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var audio: AVAudioPlayer?
     @ObservationIgnored private var audioEndDeviceTime: TimeInterval?
     @ObservationIgnored private var ticker: Timer?
+    @ObservationIgnored private var cueBoundaryTimer: Timer?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var remoteTargets: [(MPRemoteCommand, Any)] = []
     @ObservationIgnored private var contextIDs: [String] = []
@@ -132,6 +133,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     isolated deinit {
         artworkTask?.cancel()
         ticker?.invalidate()
+        cueBoundaryTimer?.invalidate()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         for (command, target) in remoteTargets { command.removeTarget(target) }
     }
@@ -171,10 +173,85 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         if force { notice = "Updated metadata for \(updates.count) FLAC files" }
     }
 
+    private var cueStartTime: TimeInterval { current.cueStart ?? 0 }
+
+    /// The public time, queue, Now Playing and analytics all use track-relative seconds.
+    private func relativePosition(_ audio: AVAudioPlayer?) -> TimeInterval {
+        guard let audio else { return elapsed }
+        return min(duration, max(0, audio.currentTime - cueStartTime))
+    }
+
+    private func stopCueBoundaryTimer() {
+        cueBoundaryTimer?.invalidate()
+        cueBoundaryTimer = nil
+    }
+
+    private func startCueBoundaryTimer() {
+        stopCueBoundaryTimer()
+        guard current.cueStart != nil, isPlaying else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkCueBoundary() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        cueBoundaryTimer = timer
+    }
+
+    private func checkCueBoundary() {
+        guard isPlaying, let audio, let end = current.cueEnd,
+              end < audio.duration - 0.001,
+              audio.currentTime >= end else { return }
+        if advanceContinuousCue(from: audio, endingAt: end) { return }
+        finishCueTrack()
+    }
+
+    /// Adjacent CUE songs in the same file need no second decoder or seek.
+    /// Keep the audio continuous while switching the library/Now Playing identity.
+    private func advanceContinuousCue(from audio: AVAudioPlayer, endingAt end: TimeInterval) -> Bool {
+        guard gapless, repeatMode != .one, !sleepAtEndOfTrack,
+              let entry = queue.first, let nextTrack = track(entry.trackID),
+              nextTrack.filename == current.filename,
+              let nextStart = nextTrack.cueStart, let nextEnd = nextTrack.cueEnd,
+              abs(nextStart - end) < 0.000_001,
+              nextEnd > nextStart, nextEnd <= audio.duration,
+              audio.currentTime < nextEnd else { return false }
+        accountPlayback(ending: true)
+        analytics.finish(at: Date())
+        history.append(current.id)
+        history = Array(history.suffix(100))
+        queue.removeFirst()
+        current = nextTrack
+        duration = nextEnd - nextStart
+        elapsed = relativePosition(audio)
+        accountingPosition = 0
+        analytics.begin(current)
+        accountPlayback()
+        recentIDs.removeAll { $0 == current.id }
+        recentIDs.insert(current.id, at: 0)
+        recentIDs = Array(recentIDs.prefix(50))
+        updateNowPlaying()
+        persist()
+        return true
+    }
+
+    private func finishCueTrack() {
+        guard isPlaying, current.cueStart != nil, let audio else { return }
+        accountPlayback(ending: true)
+        analytics.finish(at: Date())
+        stopCueBoundaryTimer()
+        gaplessScheduler.cancel()
+        audioEndDeviceTime = nil
+        audio.pause()
+        audio.currentTime = min(audio.duration, cueStartTime + duration)
+        elapsed = duration
+        isPlaying = false
+        next(automatic: true)
+    }
+
     private func prepare(_ track: Track, preloaded: AVAudioPlayer? = nil, startedAt: TimeInterval? = nil) {
         gaplessScheduler.cancel()
         audioEndDeviceTime = nil
         artworkTask?.cancel()
+        stopCueBoundaryTimer()
         accountPlayback()
         audio?.stop(); audio = nil; isPlaying = false; elapsed = 0; current = track
         visualizer.attach(nil)
@@ -191,16 +268,26 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
             nextAudio.volume = volume * replayGain.multiplier(for: track, headroomDB: replayGainHeadroom)
             nextAudio.enableRate = true
             nextAudio.rate = playbackRate
-            if preloaded == nil { nextAudio.prepareToPlay() }
+            let start = track.cueStart ?? 0
+            let end = min(track.cueEnd ?? nextAudio.duration, nextAudio.duration)
+            guard start.isFinite, end.isFinite, start >= 0, end > start,
+                  (track.cueStart == nil) == (track.cueEnd == nil) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if preloaded == nil {
+                nextAudio.prepareToPlay()
+                nextAudio.currentTime = start
+            }
             audio = nextAudio
-            if preloaded != nil { isPlaying = nextAudio.isPlaying; elapsed = nextAudio.currentTime }
+            duration = end - start
+            if preloaded != nil { isPlaying = nextAudio.isPlaying; elapsed = relativePosition(nextAudio) }
             visualizer.attach(nextAudio)
-            duration = nextAudio.duration
             if let startedAt { audioEndDeviceTime = startedAt + duration / Double(playbackRate) }
             if preloaded != nil {
                 recentIDs.removeAll { $0 == track.id }; recentIDs.insert(track.id, at: 0)
                 recentIDs = Array(recentIDs.prefix(50))
             }
+            current.length = duration
             if let index = tracks.firstIndex(where: { $0.id == track.id }) { tracks[index].length = duration }
             if useSystemIntegration {
                 let artwork = ImageRenderer(content: AlbumArtwork(style: track.style).frame(width: 400, height: 400)).uiImage
@@ -256,14 +343,17 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
                 try session.setActive(true)
                 updateOutputRoute()
             }
-            if audio.currentTime >= audio.duration - 0.1 {
-                audio.currentTime = 0; elapsed = 0; analytics.begin(current)
+            let restartThreshold = current.cueStart == nil ? 0.1 : min(0.01, duration / 2)
+            if elapsed >= duration - restartThreshold || relativePosition(audio) >= duration - restartThreshold ||
+                audio.currentTime < cueStartTime {
+                audio.currentTime = cueStartTime; elapsed = 0; analytics.begin(current)
             } else if analytics.session?.finished == true { analytics.begin(current) }
-            accountingPosition = audio.currentTime
+            accountingPosition = relativePosition(audio)
             audio.rate = playbackRate
             let start = audio.deviceCurrentTime + 0.02
             isPlaying = audio.play(atTime: start)
-            audioEndDeviceTime = isPlaying ? start + (audio.duration - audio.currentTime) / Double(playbackRate) : nil
+            audioEndDeviceTime = isPlaying ? start + (duration - relativePosition(audio)) / Double(playbackRate) : nil
+            startCueBoundaryTimer()
             if isPlaying {
                 recentIDs.removeAll { $0 == current.id }
                 recentIDs.insert(current.id, at: 0)
@@ -273,7 +363,16 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         } catch { self.error = "Audio playback couldn’t start. Please try again." }
     }
 
-    func pause() { gaplessScheduler.cancel(); audioEndDeviceTime = nil; accountPlayback(); audio?.pause(); isPlaying = false; elapsed = audio?.currentTime ?? elapsed; updateNowPlaying(); persist() }
+    func pause() {
+        stopCueBoundaryTimer()
+        gaplessScheduler.cancel(); audioEndDeviceTime = nil
+        accountPlayback(); audio?.pause(); isPlaying = false
+        // At a physical EOF AVAudioPlayer may reset to zero; retain a completed CUE position.
+        if !(current.cueStart != nil && elapsed >= duration) {
+            elapsed = relativePosition(audio)
+        }
+        updateNowPlaying(); persist()
+    }
     func toggle() { isPlaying ? pause() : play() }
     func seek(to value: TimeInterval) {
         guard value.isFinite else { return }
@@ -281,7 +380,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         audioEndDeviceTime = nil
         accountPlayback()
         elapsed = min(max(value, 0), duration)
-        audio?.currentTime = elapsed
+        audio?.currentTime = cueStartTime + elapsed
         visualizer.reset()
         accountingPosition = elapsed
         updateNowPlaying(); persist()
@@ -418,14 +517,16 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     func tick(now: Date = Date()) {
         if let sleepDeadline, now >= sleepDeadline { pause(); cancelSleepTimer(); notice = "Sleep timer finished" }
         guard isPlaying else { return }
+        checkCueBoundary()
+        guard isPlaying else { return }
         accountPlayback(at: now)
-        elapsed = audio?.currentTime ?? elapsed
+        elapsed = relativePosition(audio)
         if now.timeIntervalSince(lastSaved) > 5 { persist(); lastSaved = now }
     }
 
     private func accountPlayback(ending: Bool = false, at date: Date = Date()) {
         guard ready, isPlaying, let audio else { return }
-        let position = ending ? duration : audio.currentTime
+        let position = ending ? duration : relativePosition(audio)
         let delta = position - accountingPosition
         guard delta > 0, delta.isFinite, playbackRate > 0 else { return }
         // AVAudioPlayer can reset its position before its finish callback is delivered.
@@ -436,7 +537,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
 
     func resetAnalytics() {
         analytics.reset(); if !current.id.isEmpty { analytics.begin(current) }
-        accountingPosition = audio?.currentTime ?? elapsed
+        accountingPosition = relativePosition(audio)
         persist()
     }
 
@@ -452,11 +553,18 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         var failed = 0
         for track in candidates {
             do {
-                if let url = url(for: track), FileManager.default.fileExists(atPath: url.path) {
+                let sharedAudio = tracks.contains {
+                    $0.isImported && $0.id != track.id && !removed.contains($0.id) && $0.filename == track.filename
+                }
+                if !sharedAudio, let url = url(for: track), FileManager.default.fileExists(atPath: url.path) {
                     try FileManager.default.removeItem(at: url)
                 }
                 removed.insert(track.id)
-                if let artworkURL = artworkURL(for: track) { try? FileManager.default.removeItem(at: artworkURL) }
+                if let image = track.artworkFilename,
+                   !tracks.contains(where: { !removed.contains($0.id) && $0.artworkFilename == image }),
+                   let artworkURL = artworkURL(for: track) {
+                    try? FileManager.default.removeItem(at: artworkURL)
+                }
             } catch { failed += 1 }
         }
         if !removed.isEmpty {
@@ -478,13 +586,34 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         return removed
     }
 
-    func importFiles(_ urls: [URL]) async {
+    func importFiles(_ urls: [URL], cueURLs: [URL] = []) async {
         guard !importing, !storageLocked else { return }
         importing = true
         importCompleted = 0; importTotal = urls.count; importFilename = "Checking existing files…"
         await indexExistingAudio()
         defer { importing = false }
         var failed = 0, added = 0, duplicates = 0
+        var duplicateCue = false
+        // Only associate CUE sheets with files the user actually selected, in the same folder.
+        var cueByAudio: [URL: CueSheet] = [:]
+        var ambiguousAudio = Set<URL>()
+        var cueProblems = 0
+        for cueURL in cueURLs {
+            let access = cueURL.startAccessingSecurityScopedResource()
+            defer { if access { cueURL.stopAccessingSecurityScopedResource() } }
+            guard let sheet = CueSheet.read(at: cueURL),
+                  let audioURL = urls.first(where: {
+                      $0.deletingLastPathComponent().standardizedFileURL ==
+                          cueURL.deletingLastPathComponent().standardizedFileURL &&
+                      $0.lastPathComponent.caseInsensitiveCompare(sheet.audioFilename) == .orderedSame
+                  }) else { cueProblems += 1; continue }
+            let key = audioURL.standardizedFileURL
+            if cueByAudio[key] != nil || ambiguousAudio.contains(key) {
+                cueByAudio.removeValue(forKey: key)
+                ambiguousAudio.insert(key)
+                cueProblems += 1
+            } else { cueByAudio[key] = sheet }
+        }
         for url in urls {
             importFilename = url.lastPathComponent
             defer { importCompleted += 1 }
@@ -492,20 +621,40 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
                 let destination = documentsURL
                 let style = tracks.count % 3
                 let hashes = Set(tracks.compactMap(\.contentHash))
-                let outcome = try await Task.detached(priority: .userInitiated) { try await AudioImporter.importFile(url, to: destination, style: style, knownHashes: hashes) }.value
+                guard !ambiguousAudio.contains(url.standardizedFileURL) else { failed += 1; continue }
+                let sheet = cueByAudio[url.standardizedFileURL]
+                let outcome = try await Task.detached(priority: .userInitiated) {
+                    try await AudioImporter.importFile(url, to: destination, style: style, knownHashes: hashes, cue: sheet)
+                }.value
                 guard let result = outcome else {
-                    duplicates += 1; continue
+                    duplicates += 1
+                    if sheet != nil { duplicateCue = true }
+                    continue
                 }
-                added += 1
-                tracks.append(result.track)
-                if let text = result.lyrics, !text.isEmpty { lyrics[result.track.id] = text }
+                guard let first = result.tracks.first else { failed += 1; continue }
+                added += result.tracks.count
+                tracks.append(contentsOf: result.tracks)
+                if let text = result.lyrics, !text.isEmpty { lyrics[first.id] = text }
                 if current.id.isEmpty {
-                    prepare(result.track); contextIDs = tracks.map(\.id); contextName = "All music"; rebuildQueue()
-                } else if contextName == "All music" { contextIDs.append(result.track.id); queue.append(QueueEntry(trackID: result.track.id)) }
+                    prepare(first); contextIDs = tracks.map(\.id); contextName = "All music"; rebuildQueue()
+                } else if contextName == "All music" {
+                    contextIDs.append(contentsOf: result.tracks.map(\.id))
+                    queue.append(contentsOf: result.tracks.map { QueueEntry(trackID: $0.id) })
+                }
                 persist()
             } catch { failed += 1 }
         }
-        if failed > 0 { error = "Couldn’t import \(failed) file(s). Choose unprotected FLAC, MP3, M4A, WAV, AIFF, or another supported audio format." }
+        if failed > 0 || cueProblems > 0 || duplicateCue {
+            var messages: [String] = []
+            if failed > 0 { messages.append("Couldn’t import \(failed) audio file(s). Check the format and CUE timestamps.") }
+            if cueProblems > 0 {
+                messages.append("Couldn’t use \(cueProblems) CUE sheet(s). Select a single-image CUE and its matching audio file together. Unmatched audio may have been imported as one track.")
+            }
+            if duplicateCue {
+                messages.append("A CUE audio image is already in the library. If it is listed as one long song, remove that Luma copy and import the album folder again.")
+            }
+            error = messages.joined(separator: " ")
+        }
         notice = "Added \(added) · Skipped \(duplicates) duplicate(s) · Failed \(failed)"
     }
 
@@ -574,12 +723,13 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     }
     private func applyGain() { audio?.volume = volume * replayGain.multiplier(for: current, headroomDB: replayGainHeadroom) }
     private func scheduleGapless() {
-        guard ready, gapless, isPlaying, !sleepAtEndOfTrack, let audio else { gaplessScheduler.cancel(); return }
+        guard ready, gapless, isPlaying, !sleepAtEndOfTrack, current.cueStart == nil,
+              let audio else { gaplessScheduler.cancel(); return }
         if queue.isEmpty, repeatMode == .all {
             queue = (shuffle ? contextIDs.shuffled() : contextIDs).map { QueueEntry(trackID: $0) }
         }
         let candidate = repeatMode == .one ? current : queue.first.flatMap { track($0.trackID) }
-        guard let candidate, let url = url(for: candidate) else { gaplessScheduler.cancel(); return }
+        guard let candidate, candidate.cueStart == nil, let url = url(for: candidate) else { gaplessScheduler.cancel(); return }
         gaplessScheduler.schedule(candidate, url: url, after: audio, volume: volume * replayGain.multiplier(for: candidate, headroomDB: replayGainHeadroom), rate: playbackRate, endTime: audioEndDeviceTime)
     }
     func updateOutputRoute() {
@@ -608,6 +758,10 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.audio === player else { return }
             if flag {
+                if self.current.cueStart != nil {
+                    self.finishCueTrack()
+                    return
+                }
                 self.accountPlayback(ending: true)
                 self.analytics.finish(at: Date())
                 self.next(automatic: true)
@@ -695,8 +849,8 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
 }
 
 private enum AudioImporter {
-    struct Result: Sendable { var track: Track; var lyrics: String? }
-    static func importFile(_ url: URL, to directory: URL, style: Int, knownHashes: Set<String>) async throws -> Result? {
+    struct Result: Sendable { var tracks: [Track]; var lyrics: String? }
+    static func importFile(_ url: URL, to directory: URL, style: Int, knownHashes: Set<String>, cue: CueSheet? = nil) async throws -> Result? {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let contentHash = try AudioFileIdentity.hash(url)
@@ -742,11 +896,158 @@ private enum AudioImporter {
                 if bits > 0 { track.bitDepth = bits }
             }
             if let native = FLACMetadata.read(at: destination) { track = native.applying(to: track) }
-            return Result(track: track, lyrics: try? await asset.load(.lyrics))
+            if let cue {
+                guard let songs = cue.tracks(from: track, duration: validator.duration) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                return Result(tracks: songs, lyrics: nil)
+            }
+            return Result(tracks: [track], lyrics: try? await asset.load(.lyrics))
         } catch {
             try? FileManager.default.removeItem(at: destination)
             try? FileManager.default.removeItem(at: artworkURL)
             throw error
         }
+    }
+}
+/// A single-image CUE sheet. FILE names are matched only against selected audio;
+/// the sheet never grants access to other files or writes paths.
+private struct CueSheet: Sendable {
+    private struct Song: Sendable {
+        let number: Int
+        var title: String?
+        var performer: String?
+        var start: TimeInterval?
+    }
+
+    let audioFilename: String
+    private let title: String?
+    private let performer: String?
+    private let songs: [Song]
+
+    static func read(at url: URL) -> CueSheet? {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0, size <= 2_000_000,
+              let data = try? Data(contentsOf: url), data.count <= 2_000_000 else { return nil }
+        let text: String?
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
+            text = String(data: data, encoding: .utf16)
+        } else {
+            text = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .windowsCP1251)
+                ?? String(data: data, encoding: .windowsCP1252)
+        }
+        guard let text else { return nil }
+        return parse(text)
+    }
+
+    private static func parse(_ text: String) -> CueSheet? {
+        var filename: String?
+        var albumTitle: String?
+        var albumPerformer: String?
+        var songs: [Song] = []
+
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+            let parts = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+            guard let key = parts.first else { continue }
+            let value = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+            switch key.uppercased() {
+            case "FILE":
+                // Multiple FILE sections (e.g. one FLAC per track) are not this importer’s format.
+                guard filename == nil, songs.isEmpty, let name = fileName(from: value) else { return nil }
+                filename = name
+            case "TRACK":
+                let fields = value.split(whereSeparator: { $0.isWhitespace })
+                guard filename != nil, fields.count == 2,
+                      fields[1].uppercased() == "AUDIO",
+                      let number = Int(fields[0]), number > 0, number <= 999,
+                      songs.last.map({ $0.number < number }) ?? true else { return nil }
+                songs.append(Song(number: number, title: nil, performer: nil, start: nil))
+            case "TITLE":
+                let name = unquote(value)
+                if songs.isEmpty { albumTitle = name }
+                else { songs[songs.count - 1].title = name }
+            case "PERFORMER":
+                let name = unquote(value)
+                if songs.isEmpty { albumPerformer = name }
+                else { songs[songs.count - 1].performer = name }
+            case "INDEX":
+                let fields = value.split(whereSeparator: { $0.isWhitespace })
+                guard !songs.isEmpty, fields.count == 2, let index = Int(fields[0]) else { return nil }
+                // INDEX 00 is a pregap; INDEX 01 is the actual song start.
+                guard index == 1 else { continue }
+                guard songs[songs.count - 1].start == nil,
+                      let time = seconds(String(fields[1])) else { return nil }
+                songs[songs.count - 1].start = time
+            default: continue // REM, PREGAP, FLAGS and other metadata are optional.
+            }
+        }
+        guard let filename, !songs.isEmpty, songs.allSatisfy({ $0.start != nil }) else { return nil }
+        return CueSheet(audioFilename: filename, title: albumTitle, performer: albumPerformer, songs: songs)
+    }
+
+    private static func fileName(from value: String) -> String? {
+        let name: String
+        if value.first == "\"" {
+            guard let quote = value.dropFirst().firstIndex(of: "\""),
+                  !value[value.index(after: quote)...].trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            name = String(value[value.index(after: value.startIndex)..<quote])
+        } else {
+            let fields = value.split(whereSeparator: { $0.isWhitespace })
+            guard fields.count >= 2 else { return nil }
+            name = fields.dropLast().joined(separator: " ")
+        }
+        guard !name.isEmpty, name != ".", name != "..",
+              !name.contains("/"), !name.contains("\\"), !name.contains("\0") else { return nil }
+        return name
+    }
+
+    private static func unquote(_ value: String) -> String? {
+        let cleaned = value.first == "\"" && value.last == "\""
+            ? String(value.dropFirst().dropLast())
+            : value
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func seconds(_ value: String) -> TimeInterval? {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let minutes = Int(parts[0]), (0...100_000).contains(minutes),
+              let seconds = Int(parts[1]), (0..<60).contains(seconds),
+              let frames = Int(parts[2]), (0..<75).contains(frames) else { return nil }
+        return Double(minutes * 60 + seconds) + Double(frames) / 75.0
+    }
+
+    func tracks(from source: Track, duration: TimeInterval) -> [Track]? {
+        guard duration.isFinite, duration > 0 else { return nil }
+        var result: [Track] = []
+        for (index, song) in songs.enumerated() {
+            guard let start = song.start, start >= 0, start < duration else { return nil }
+            let end: TimeInterval
+            if index + 1 < songs.count {
+                guard let nextStart = songs[index + 1].start else { return nil }
+                end = nextStart
+            } else {
+                end = duration
+            }
+            guard end > start, end <= duration else { return nil }
+            var track = source
+            // Keep a unique library identity for each song, but share the source image and hash.
+            if index > 0 { track.id = UUID().uuidString }
+            track.title = song.title ?? "Track \(song.number)"
+            track.artist = song.performer ?? performer ?? source.artist
+            track.album = title ?? source.album
+            track.albumArtist = performer ?? source.albumArtist ?? source.artist
+            track.trackNumber = song.number
+            track.cueStart = start
+            track.cueEnd = end
+            track.length = end - start
+            // Whole-image track gain/peak do not describe individual songs.
+            track.replayGainTrackDB = nil
+            track.replayGainTrackPeak = nil
+            result.append(track)
+        }
+        return result
     }
 }
