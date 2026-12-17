@@ -1,7 +1,7 @@
 import SwiftUI
 
 private struct LyricsClientKey: EnvironmentKey {
-    static let defaultValue: any LyricsSearching = LRCLIBClient()
+    static let defaultValue: any LyricsSearching = LumaLyricsService.shared
 }
 
 extension EnvironmentValues {
@@ -14,6 +14,7 @@ extension EnvironmentValues {
 struct LyricsLookupView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.lyricsClient) private var client
+    @Environment(MusicPlayer.self) private var player
     let track: Track
     @State private var title: String
     @State private var artist: String
@@ -39,6 +40,17 @@ struct LyricsLookupView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Toggle("Auto-download lyrics", isOn: Binding(
+                        get: { player.autoDownloadLyrics },
+                        set: { player.setAutoDownloadLyrics($0) }
+                    ))
+                    .tint(Theme.accent)
+                    .accessibilityIdentifier("lyrics.autoDownload")
+                } footer: {
+                    Text("Look up missing lyrics for songs you play and save matching results for offline listening. Song details are sent to LRCLIB, never your audio. Existing lyrics are kept.")
+                }
+
                 Section {
                     TextField("Song title", text: $title).accessibilityIdentifier("lyrics.searchTitle")
                     TextField("Artist (optional)", text: $artist).accessibilityIdentifier("lyrics.searchArtist")
@@ -108,6 +120,9 @@ struct LyricsLookupView: View {
                 }
             }
         }
+        // Coordinate with background lookups so user-initiated searches take priority.
+        .onAppear { player.setManualLyricsLookupActive(true) }
+        .onDisappear { player.setManualLyricsLookupActive(false) }
     }
 }
 
