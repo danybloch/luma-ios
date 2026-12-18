@@ -16,6 +16,8 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     private(set) var playlists: [Playlist] = []
     private(set) var lyrics: [String: String] = [:]
     private(set) var autoDownloadLyrics = false
+    private(set) var autoDownloadArtwork = true
+    private(set) var artworkRevision = 0
     private(set) var recentIDs: [String] = []
     private(set) var queue: [QueueEntry] = []
     private(set) var contextName = "All music"
@@ -86,6 +88,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         self.useSystemIntegration = systemIntegration
         super.init()
         autoDownloadLyrics = defaults.bool(forKey: "luma.autoDownloadLyrics")
+        autoDownloadArtwork = defaults.object(forKey: "luma.autoDownloadArtwork") == nil || defaults.bool(forKey: "luma.autoDownloadArtwork")
         autoLyricsExcludedIDs = Set(defaults.stringArray(forKey: "luma.autoLyricsExcludedIDs") ?? [])
         try? FileManager.default.createDirectory(at: documentsURL, withIntermediateDirectories: true)
         var saved: LibraryState?
@@ -153,10 +156,69 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     func track(_ id: String) -> Track? { tracks.first { $0.id == id } }
     func url(for track: Track) -> URL? { track.isImported ? documentsURL.appendingPathComponent(track.filename) : track.url }
     func artworkURL(for track: Track) -> URL? { track.artworkFilename.map { documentsURL.appendingPathComponent($0) } }
+    var artworkNetworkAllowed: Bool { autoDownloadArtwork && useSystemIntegration }
+
+    var onlineArtworkDirectory: URL {
+        documentsURL.appendingPathComponent(".Luma", isDirectory: true)
+            .appendingPathComponent("OnlineArtwork", isDirectory: true)
+    }
+
+    func albumArtworkLookup(for track: Track) -> ArtworkLookup? {
+        ArtworkLookup.album(artist: track.albumGroupingArtist, title: track.album)
+    }
+
     func artworkSource(for track: Track) -> ArtworkSource? {
+        guard !track.id.isEmpty else { return nil }
         let flac = track.isImported && track.filename.lowercased().hasSuffix(".flac") ? url(for: track) : nil
-        guard let sourceURL = artworkURL(for: track) ?? flac else { return nil }
-        return ArtworkSource(url: sourceURL, fallbackFLAC: flac)
+        let lookup = albumArtworkLookup(for: track)
+        var embedded = artworkURL(for: track)
+        if embedded == nil, let lookup,
+           let other = tracks.first(where: { $0.artworkFilename != nil && albumArtworkLookup(for: $0) == lookup }) {
+            embedded = artworkURL(for: other)
+        }
+        guard embedded != nil || flac != nil || lookup != nil else { return nil }
+        return ArtworkSource(url: embedded ?? flac ?? onlineArtworkDirectory.appendingPathComponent("no-embedded-image"),
+                             fallbackFLAC: flac, lookup: lookup, directory: onlineArtworkDirectory,
+                             allowNetwork: artworkNetworkAllowed, revision: artworkRevision)
+    }
+
+    func setAutoDownloadArtwork(_ enabled: Bool) {
+        guard autoDownloadArtwork != enabled else { return }
+        autoDownloadArtwork = enabled
+        defaults.set(enabled, forKey: "luma.autoDownloadArtwork")
+        if useSystemIntegration { refreshCurrentArtwork() }
+    }
+
+    func setCustomArtwork(_ url: URL, for lookup: ArtworkLookup) async {
+        do {
+            try await ArtworkLoader.shared.setCustomImage(url, for: lookup, directory: onlineArtworkDirectory)
+            artworkRevision += 1
+            if useSystemIntegration { refreshCurrentArtwork() }
+        } catch { self.error = "Couldn’t save artwork. Choose a valid image smaller than 20 MB." }
+    }
+
+    func resetCustomArtwork(for lookup: ArtworkLookup) async {
+        do {
+            try await ArtworkLoader.shared.resetCustomImage(for: lookup, directory: onlineArtworkDirectory)
+            artworkRevision += 1
+            if useSystemIntegration { refreshCurrentArtwork() }
+        } catch { self.error = "Couldn’t remove the custom artwork." }
+    }
+
+    private func refreshCurrentArtwork() {
+        artworkTask?.cancel()
+        let track = current
+        guard !track.id.isEmpty else { return }
+        let fallback = ImageRenderer(content: AlbumArtwork(style: track.style).frame(width: 400, height: 400)).uiImage
+        lockScreenArtwork = fallback.map { image in MPMediaItemArtwork(boundsSize: image.size) { _ in image } }
+        updateNowPlaying()
+        guard let source = artworkSource(for: track) else { return }
+        artworkTask = Task { [weak self] in
+            guard let asset = await ArtworkLoader.shared.load(source), !Task.isCancelled,
+                  let self, self.current.id == track.id else { return }
+            self.lockScreenArtwork = MPMediaItemArtwork(boundsSize: asset.image.size) { _ in asset.image }
+            self.updateNowPlaying()
+        }
     }
     func tracks(in playlist: Playlist) -> [Track] { playlist.trackIDs.compactMap(track) }
 
@@ -181,7 +243,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
             if current.id == id { current = updated }
             analytics.updateMetadata(for: updated)
         }
-        if !updates.isEmpty { applyGain(); updateNowPlaying(); persist() }
+        if !updates.isEmpty { applyGain(); if useSystemIntegration { refreshCurrentArtwork() }; updateNowPlaying(); persist() }
         if force { notice = "Updated metadata for \(updates.count) FLAC files" }
     }
 
@@ -302,18 +364,7 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
             }
             current.length = duration
             if let index = tracks.firstIndex(where: { $0.id == track.id }) { tracks[index].length = duration }
-            if useSystemIntegration {
-                let artwork = ImageRenderer(content: AlbumArtwork(style: track.style).frame(width: 400, height: 400)).uiImage
-                lockScreenArtwork = artwork.map { image in MPMediaItemArtwork(boundsSize: image.size) { _ in image } }
-                if let source = artworkSource(for: track) {
-                    artworkTask = Task { [weak self] in
-                        guard let asset = await ArtworkLoader.shared.load(source), !Task.isCancelled,
-                              let self, self.current.id == track.id else { return }
-                        self.lockScreenArtwork = MPMediaItemArtwork(boundsSize: asset.image.size) { _ in asset.image }
-                        self.updateNowPlaying()
-                    }
-                }
-            }
+            if useSystemIntegration { refreshCurrentArtwork() }
         } catch {
             duration = 0
             self.error = "This track couldn’t be opened. Try importing a supported audio file."
@@ -1237,3 +1288,4 @@ private enum AutomaticLyricsMatcher {
         }.first?.text
     }
 }
+
