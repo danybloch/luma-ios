@@ -534,6 +534,8 @@ struct TrackCollectionView: View {
     @State private var showArtworkImporter = false
     @State private var pendingArtworkLookup: ArtworkLookup? = nil
     @State private var editingArtwork = false
+    @State private var showArtworkReport = false
+    @State private var artworkReport = ""
 
     init(title: String, subtitle: String, source: CollectionSource, showPlayer: Binding<Bool>,
          albumIdentity: LibraryAlbumIdentity? = nil, showsArtistAlbums: Bool = true) {
@@ -640,6 +642,14 @@ struct TrackCollectionView: View {
                 if let lookup = artworkLookup {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
+                            Button("Download artwork now", systemImage: "arrow.down.circle") {
+                                Task {
+                                    editingArtwork = true
+                                    defer { editingArtwork = false }
+                                    artworkReport = await player.downloadArtworkNow(for: lookup)
+                                    showArtworkReport = true
+                                }
+                            }
                             Button("Choose image from Files", systemImage: "photo") {
                                 pendingArtworkLookup = lookup
                                 showArtworkImporter = true
@@ -651,12 +661,18 @@ struct TrackCollectionView: View {
                                     await player.resetCustomArtwork(for: lookup)
                                 }
                             }
-                        } label: { Image(systemName: "photo") }
+                        } label: {
+                            if editingArtwork { ProgressView() }
+                            else { Image(systemName: "photo") }
+                        }
                         .accessibilityLabel("Artwork options")
                         .disabled(editingArtwork)
                     }
                 }
             }
+            .alert("Artwork", isPresented: $showArtworkReport) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(artworkReport) }
             .fileImporter(isPresented: $showArtworkImporter, allowedContentTypes: [.image]) { result in
                 guard let lookup = pendingArtworkLookup else { return }
                 pendingArtworkLookup = nil
