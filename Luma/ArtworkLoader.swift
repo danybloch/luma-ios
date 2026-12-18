@@ -101,7 +101,8 @@ actor ArtworkLoader {
     private var pending: [URL: Task<ArtworkAsset?, Never>] = [:]
     private var retryAt: [URL: Date] = [:]
     private var nextMusicBrainzRequest = Date.distantPast
-    private var serviceCooldown = Date.distantPast
+    private var serviceCooldown: [String: Date] = [:]
+    private var outcomes: [URL: String] = [:]
 
     init() {
         cache.totalCostLimit = 32 * 1_024 * 1_024
@@ -168,16 +169,39 @@ actor ArtworkLoader {
         return asset
     }
 
-    private func onlineAsset(_ lookup: ArtworkLookup, directory: URL) async -> ArtworkAsset? {
+    private func onlineAsset(_ lookup: ArtworkLookup, directory: URL, force: Bool = false) async -> ArtworkAsset? {
         let file = lookup.file(in: directory)
         if let task = pending[file] { return await task.value }
-        guard Date() >= (retryAt[file] ?? .distantPast), Date() >= serviceCooldown,
-              pending.count < 24 else { return nil }
+        if !force {
+            guard Date() >= (retryAt[file] ?? .distantPast) else { return nil }
+            guard pending.count < 32 else {
+                outcomes[file] = "The artwork queue is busy. Open this album or artist again in a moment."
+                return nil
+            }
+        }
         let task = Task { await self.fetchAndSave(lookup, directory: directory) }
         pending[file] = task
         let result = await task.value
         pending[file] = nil
         return result
+    }
+
+    /// User-initiated lookup can retry a missing result without waiting for its negative cache.
+    /// Do not remove a custom or embedded cover.
+    func downloadReport(_ lookup: ArtworkLookup, directory: URL) async -> String {
+        let file = lookup.file(in: directory)
+        if localAsset(lookup.file(in: directory, custom: true)) != nil {
+            return "A custom image is already saved. Use automatic artwork to remove it first."
+        }
+        if let cached = localAsset(file, credit: storedCredit(for: file)),
+           lookup.kind == .album || cached.credit != nil {
+            return "Artwork is already saved and available offline."
+        }
+        let name = lookup.kind == .album ? "\(lookup.artist) — \(lookup.album)" : lookup.artist
+        if await onlineAsset(lookup, directory: directory, force: true) != nil {
+            return "Downloaded and saved artwork for \(name)."
+        }
+        return "\(name)\n\n\(outcomes[file] ?? "No artwork could be downloaded. Try again later.")"
     }
 
     private func fetchAndSave(_ lookup: ArtworkLookup, directory: URL) async -> ArtworkAsset? {
@@ -189,15 +213,23 @@ actor ArtworkLoader {
             case .artist: result = try await artistImage(lookup)
             }
             guard let (data, credit) = result else {
-                retryAt[file] = Date().addingTimeInterval(24 * 3600)
+                retryAt[file] = Date().addingTimeInterval(3600)
+                outcomes[file] = "No matching image was found."
                 return nil
             }
             // Save a bounded image, not the original multi-megabyte file.
             let asset = try saveImage(data, to: file, credit: credit)
             retryAt[file] = nil
+            outcomes[file] = "Artwork downloaded."
             return asset
+        } catch let error as FetchError {
+            if case .noMatch = error { retryAt[file] = Date().addingTimeInterval(3600) }
+            else { retryAt[file] = Date().addingTimeInterval(30) }
+            outcomes[file] = error.localizedDescription
+            return nil
         } catch {
-            retryAt[file] = Date().addingTimeInterval(120)
+            retryAt[file] = Date().addingTimeInterval(30)
+            outcomes[file] = error.localizedDescription
             return nil
         }
     }
@@ -236,34 +268,61 @@ actor ArtworkLoader {
 
     // MARK: - Network
 
-    private enum FetchError: Error { case response, tooLarge, cooldown }
+    private enum FetchError: LocalizedError {
+        case response(String), tooLarge(String), cooldown(String, Int), noMatch(String)
+        var errorDescription: String? {
+            switch self {
+            case .response(let message): return message
+            case .tooLarge(let host): return "\(host): response is too large."
+            case .cooldown(let host, let seconds): return "\(host) is rate-limiting requests. Try again in \(seconds) seconds."
+            case .noMatch(let message): return message
+            }
+        }
+    }
 
     private func request(_ url: URL, maxBytes: Int = 4_000_000) async throws -> Data? {
         guard url.scheme == "https", let host = url.host?.lowercased(),
-              ArtworkRedirectDelegate.allowed(host) else { throw FetchError.response }
-        try Task.checkCancellation()
-        guard Date() >= serviceCooldown else { throw FetchError.cooldown }
-        if host == "musicbrainz.org" {
-            // Re-check after sleeping because actor methods can interleave.
-            while nextMusicBrainzRequest > Date() {
-                try await Task.sleep(for: .seconds(max(0.01, nextMusicBrainzRequest.timeIntervalSinceNow)))
-                guard Date() >= serviceCooldown else { throw FetchError.cooldown }
-            }
-            nextMusicBrainzRequest = Date().addingTimeInterval(1.1)
-        }
-        var request = URLRequest(url: url, timeoutInterval: 20)
+              ArtworkRedirectDelegate.allowed(host) else { throw FetchError.response("Invalid artwork URL.") }
+        var request = URLRequest(url: url, timeoutInterval: 25)
         request.setValue("Luma-iOS/1.0 (https://github.com/danybloch/luma-ios)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request, delegate: ArtworkRedirectDelegate())
-        guard let http = response as? HTTPURLResponse else { throw FetchError.response }
-        if http.statusCode == 404 { return nil }
-        if http.statusCode == 429 || http.statusCode == 503 {
-            let seconds = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 60
-            serviceCooldown = Date().addingTimeInterval(seconds.isFinite ? max(5, seconds) : 60)
-            throw FetchError.cooldown
+        if host == "musicbrainz.org" || url.path.hasSuffix("/api.php") {
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
         }
-        guard (200..<300).contains(http.statusCode) else { throw FetchError.response }
-        guard data.count <= maxBytes else { throw FetchError.tooLarge }
-        return data
+        // Each provider gets its own cooldown. A busy archive must not stop artist lookups.
+        for attempt in 0...1 {
+            while true {
+                try Task.checkCancellation()
+                let cooldown = serviceCooldown[host] ?? .distantPast
+                let rateLimit = host == "musicbrainz.org" ? nextMusicBrainzRequest : .distantPast
+                let delay = max(cooldown, rateLimit).timeIntervalSinceNow
+                if delay <= 0 { break }
+                guard delay <= 90 else { throw FetchError.cooldown(host, Int(min(86400, ceil(delay)))) }
+                try await Task.sleep(for: .seconds(max(0.02, delay)))
+            }
+            if host == "musicbrainz.org" { nextMusicBrainzRequest = Date().addingTimeInterval(1.1) }
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await URLSession.shared.data(for: request, delegate: ArtworkRedirectDelegate())
+            } catch {
+                throw FetchError.response("\(host): \(error.localizedDescription)")
+            }
+            guard let http = response as? HTTPURLResponse else { throw FetchError.response("\(host): invalid HTTP response.") }
+            if http.statusCode == 404 { return nil }
+            if http.statusCode == 429 || http.statusCode == 503 {
+                let raw = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 8
+                let seconds = raw.isFinite ? min(86400, max(5, raw)) : 60
+                serviceCooldown[host] = Date().addingTimeInterval(seconds)
+                if attempt == 0 && seconds <= 90 { continue }
+                throw FetchError.cooldown(host, Int(ceil(seconds)))
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw FetchError.response("\(host): HTTP \(http.statusCode).")
+            }
+            guard data.count <= maxBytes else { throw FetchError.tooLarge(host) }
+            return data
+        }
+        throw FetchError.response("\(host): request failed.")
     }
 
     private func endpoint(_ base: String, _ items: [URLQueryItem]) -> URL? {
@@ -294,6 +353,23 @@ actor ArtworkLoader {
         let groups: [ReleaseGroup]
         enum CodingKeys: String, CodingKey { case groups = "release-groups" }
     }
+    private struct CoverManifest: Decodable, Sendable {
+        struct Image: Decodable, Sendable {
+            let id: String
+            let front: Bool
+            let approved: Bool?
+            enum CodingKeys: String, CodingKey { case id, front, approved }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                if let text = try? c.decode(String.self, forKey: .id) { id = text }
+                else { id = String(try c.decode(Int64.self, forKey: .id)) }
+                front = try c.decode(Bool.self, forKey: .front)
+                approved = try c.decodeIfPresent(Bool.self, forKey: .approved)
+            }
+        }
+        let release: String
+        let images: [Image]
+    }
     private struct ArtistResponse: Decodable, Sendable { let artists: [Artist] }
     private struct Release: Decodable, Sendable {
         struct CoverArt: Decodable, Sendable { let front: Bool? }
@@ -321,7 +397,24 @@ actor ArtworkLoader {
                 (credits.count == 1 && ArtworkLookup.normalize(credits[0].artist.name) == lookup.artist)
         }
         // Ambiguous same-name release groups are deliberately not guessed.
-        guard exact.count == 1, let group = exact.first, UUID(uuidString: group.id) != nil else { return nil }
+        guard exact.count == 1, let group = exact.first, UUID(uuidString: group.id) != nil else {
+            throw FetchError.noMatch(exact.isEmpty
+                ? "MusicBrainz: no exact album and artist match."
+                : "MusicBrainz: multiple matching albums; automatic selection would be ambiguous.")
+        }
+        // The release-group manifest is usually a direct JSON response. Use its archive
+        // identifier to request HTTPS thumbnails without an HTTP cover-art redirect.
+        let manifestURL = URL(string: "https://coverartarchive.org/release-group/\(group.id)/")!
+        if let data = try? await request(manifestURL),
+           let manifest = try? JSONDecoder().decode(CoverManifest.self, from: data),
+           let release = URL(string: manifest.release)?.lastPathComponent,
+           UUID(uuidString: release) != nil,
+           let front = manifest.images.first(where: { $0.front && $0.approved != false }),
+           front.id.range(of: "^[0-9]+$", options: .regularExpression) != nil,
+           let url = URL(string: "https://archive.org/download/mbid-\(release)/mbid-\(release)-\(front.id)-500.jpg"),
+           let image = try? await request(url, maxBytes: 8_000_000) {
+            return (image, nil)
+        }
         let cover = URL(string: "https://coverartarchive.org/release-group/\(group.id)/front-500")!
         if let data = try await request(cover, maxBytes: 8_000_000) { return (data, nil) }
 
@@ -337,7 +430,7 @@ actor ArtworkLoader {
             let url = URL(string: "https://coverartarchive.org/release/\(release.id)/front-500")!
             if let data = try await request(url, maxBytes: 8_000_000) { return (data, nil) }
         }
-        return nil
+        throw FetchError.noMatch("Cover Art Archive: a matching album was found, but no downloadable front cover is available.")
     }
 
     private struct ArtistRelations: Decodable, Sendable {
@@ -395,8 +488,12 @@ actor ArtworkLoader {
         ]), let search = try await request(searchURL) else { return nil }
         let exact = try JSONDecoder().decode(ArtistResponse.self, from: search).artists
             .filter { ArtworkLookup.normalize($0.name) == lookup.artist }
-        guard exact.count == 1, let artist = exact.first, UUID(uuidString: artist.id) != nil,
-              let artistURL = endpoint("https://musicbrainz.org/ws/2/artist/\(artist.id)", [
+        guard exact.count == 1, let artist = exact.first, UUID(uuidString: artist.id) != nil else {
+            throw FetchError.noMatch(exact.isEmpty
+                ? "MusicBrainz: no exact artist match."
+                : "MusicBrainz: multiple artists share this name.")
+        }
+        guard let artistURL = endpoint("https://musicbrainz.org/ws/2/artist/\(artist.id)", [
                 URLQueryItem(name: "inc", value: "url-rels"), URLQueryItem(name: "fmt", value: "json")
               ]), let relationData = try await request(artistURL) else { return nil }
         let relations = try JSONDecoder().decode(ArtistRelations.self, from: relationData).relations ?? []
@@ -406,14 +503,17 @@ actor ArtworkLoader {
                   url.lastPathComponent.range(of: "^Q[0-9]+$", options: .regularExpression) != nil else { return nil }
             return url.lastPathComponent
         })
-        guard ids.count == 1, let id = ids.first,
-              let wikidataURL = endpoint("https://www.wikidata.org/w/api.php", [
+        guard ids.count == 1, let id = ids.first else {
+            throw FetchError.noMatch("MusicBrainz: no unambiguous Wikidata link for this artist.")
+        }
+        guard let wikidataURL = endpoint("https://www.wikidata.org/w/api.php", [
                 URLQueryItem(name: "action", value: "wbgetclaims"), URLQueryItem(name: "entity", value: id),
                 URLQueryItem(name: "property", value: "P18"), URLQueryItem(name: "format", value: "json")
               ]), let imageData = try await request(wikidataURL) else { return nil }
         let claims = try JSONDecoder().decode(WikidataClaims.self, from: imageData).claims["P18"] ?? []
         let preferred = claims.filter { $0.rank == "preferred" }
         let images = preferred.isEmpty ? claims.filter { $0.rank != "deprecated" } : preferred
+        guard !images.isEmpty else { throw FetchError.noMatch("Wikidata: no photo listed for this artist.") }
         for claim in images.prefix(3) {
             guard let filename = claim.mainsnak.datavalue?.value, !filename.isEmpty,
                   let commonsURL = endpoint("https://commons.wikimedia.org/w/api.php", [
@@ -442,7 +542,7 @@ actor ArtworkLoader {
             let credit = ArtworkCredit(author: author, license: license, licenseURL: licenseURL, sourceURL: source)
             return (data, credit)
         }
-        return nil
+        throw FetchError.noMatch("Wikimedia Commons: no suitable downloadable photo with attribution was found.")
     }
 
     nonisolated static func dominantTint(in image: CGImage) -> ArtworkTint {
@@ -481,4 +581,3 @@ actor ArtworkLoader {
         return ArtworkTint(red: dominant.red / count, green: dominant.green / count, blue: dominant.blue / count)
     }
 }
-
