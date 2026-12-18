@@ -189,6 +189,13 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         if useSystemIntegration { refreshCurrentArtwork() }
     }
 
+    func downloadArtworkNow(for lookup: ArtworkLookup) async -> String {
+        let report = await ArtworkLoader.shared.downloadReport(lookup, directory: onlineArtworkDirectory)
+        artworkRevision += 1
+        if useSystemIntegration { refreshCurrentArtwork() }
+        return report
+    }
+
     func setCustomArtwork(_ url: URL, for lookup: ArtworkLookup) async {
         do {
             try await ArtworkLoader.shared.setCustomImage(url, for: lookup, directory: onlineArtworkDirectory)
@@ -1288,4 +1295,3 @@ private enum AutomaticLyricsMatcher {
         }.first?.text
     }
 }
-
