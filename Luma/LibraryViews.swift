@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import UniformTypeIdentifiers
 
 private enum LibrarySection: String, CaseIterable { case songs = "Songs", albums = "Albums", artists = "Artists", favorites = "Favorites" }
 
@@ -189,7 +190,7 @@ private enum LibraryGrouping {
                 id: entry.key,
                 title: preferredName(ordered.map { albumName($0.album) }, fallback: "Imported audio"),
                 artist: preferredName(ordered.map { artistName($0.albumGroupingArtist) }, fallback: "Unknown artist"),
-                representative: first,
+                representative: ordered.first(where: { $0.artworkFilename != nil }) ?? first,
                 tracks: ordered
             )
         }.sorted { lhs, rhs in
@@ -313,7 +314,7 @@ struct LibraryView: View {
             TrackCollectionView(title: artist, subtitle: "Artist", source: .artist(artist), showPlayer: $showPlayer)
         } label: {
             HStack(spacing: 14) {
-                Image(systemName: "person.crop.circle").font(.system(size: 38, weight: .ultraLight)).frame(width: 54, height: 54).background(.white.opacity(0.05), in: Circle())
+                ArtistArtworkView(artist: artist, size: 54)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(artist).font(.subheadline.weight(.medium))
                     Text("\(count) tracks").font(.caption).foregroundStyle(Theme.secondary)
@@ -478,6 +479,10 @@ struct LibraryView: View {
                             Button("Done") { selecting = false; selectedIDs = [] }
                         } else {
                             Menu {
+                                Toggle("Auto-download artwork", isOn: Binding(
+                                    get: { player.autoDownloadArtwork },
+                                    set: { player.setAutoDownloadArtwork($0) }
+                                ))
                                 Button("Select songs", systemImage: "checkmark.circle") {
                                     section = .songs; genre = ""; year = ""; selectedIDs = []; selecting = true
                                 }.disabled(importedIDs.isEmpty || player.importing)
@@ -526,6 +531,25 @@ struct TrackCollectionView: View {
     @Binding var showPlayer: Bool
     var albumIdentity: LibraryAlbumIdentity? = nil
     var showsArtistAlbums = true
+    @State private var showArtworkImporter = false
+    @State private var pendingArtworkLookup: ArtworkLookup? = nil
+    @State private var editingArtwork = false
+
+    init(title: String, subtitle: String, source: CollectionSource, showPlayer: Binding<Bool>,
+         albumIdentity: LibraryAlbumIdentity? = nil, showsArtistAlbums: Bool = true) {
+        self.title = title
+        self.subtitle = subtitle
+        self.source = source
+        self._showPlayer = showPlayer
+        self.albumIdentity = albumIdentity
+        self.showsArtistAlbums = showsArtistAlbums
+    }
+
+    private var artworkLookup: ArtworkLookup? {
+        if isArtistOverview { return ArtworkLookup.artist(title) }
+        if case .album = source, let track = tracks.first { return player.albumArtworkLookup(for: track) }
+        return nil
+    }
 
     private var tracks: [Track] {
         if let albumIdentity {
@@ -570,7 +594,13 @@ struct TrackCollectionView: View {
 
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                if let track = collection.first { TrackArtwork(track: track).frame(width: 170, height: 170).clipShape(.rect(cornerRadius: 20)).frame(maxWidth: .infinity).padding(.vertical, 12) }
+                if isArtistOverview {
+                    ArtistArtworkView(artist: title, size: 170, showsCredit: true)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                } else if let track = collection.first(where: { $0.artworkFilename != nil }) ?? collection.first {
+                    TrackArtwork(track: track).frame(width: 170, height: 170).clipShape(.rect(cornerRadius: 20))
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                }
                 Text(title).font(.system(size: 32, design: .serif))
                 if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(Theme.secondary) }
                 if isArtistOverview {
@@ -606,6 +636,106 @@ struct TrackCollectionView: View {
                 }
             }.padding(24).frame(maxWidth: 600).frame(maxWidth: .infinity)
         }.background { AppBackground() }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let lookup = artworkLookup {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button("Choose image from Files", systemImage: "photo") {
+                                pendingArtworkLookup = lookup
+                                showArtworkImporter = true
+                            }
+                            Button("Use automatic artwork", systemImage: "arrow.counterclockwise") {
+                                Task {
+                                    editingArtwork = true
+                                    defer { editingArtwork = false }
+                                    await player.resetCustomArtwork(for: lookup)
+                                }
+                            }
+                        } label: { Image(systemName: "photo") }
+                        .accessibilityLabel("Artwork options")
+                        .disabled(editingArtwork)
+                    }
+                }
+            }
+            .fileImporter(isPresented: $showArtworkImporter, allowedContentTypes: [.image]) { result in
+                guard let lookup = pendingArtworkLookup else { return }
+                pendingArtworkLookup = nil
+                switch result {
+                case .success(let url):
+                    Task {
+                        editingArtwork = true
+                        defer { editingArtwork = false }
+                        await player.setCustomArtwork(url, for: lookup)
+                    }
+                case .failure(let error): player.error = error.localizedDescription
+                }
+            }
+    }
+}
+
+private struct ArtistArtworkView: View {
+    @Environment(MusicPlayer.self) private var player
+    let artist: String
+    let size: CGFloat
+    var showsCredit = false
+    @State private var asset: ArtworkAsset?
+    @State private var loadedRequest: Request?
+
+    init(artist: String, size: CGFloat, showsCredit: Bool = false) {
+        self.artist = artist; self.size = size; self.showsCredit = showsCredit
+    }
+
+    private struct Request: Equatable {
+        let lookup: ArtworkLookup?
+        let directory: URL
+        let network: Bool
+        let revision: Int
+    }
+
+    private var request: Request {
+        Request(lookup: ArtworkLookup.artist(artist), directory: player.onlineArtworkDirectory,
+                network: player.artworkNetworkAllowed, revision: player.artworkRevision)
+    }
+
+    var body: some View {
+        let current = request
+        VStack(spacing: 5) {
+            Group {
+                if loadedRequest == current, let asset {
+                    Image(uiImage: asset.image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: size * 0.7, weight: .ultraLight))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.white.opacity(0.05))
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .accessibilityHidden(true)
+
+            if showsCredit, loadedRequest == current, let credit = asset?.credit {
+                if !credit.author.isEmpty {
+                    Text(credit.author).font(.caption2).foregroundStyle(Theme.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                HStack(spacing: 8) {
+                    Link("Photo: Wikimedia Commons", destination: credit.sourceURL)
+                    if let url = credit.licenseURL {
+                        Link(credit.license, destination: url)
+                    } else { Text(credit.license) }
+                }.font(.caption2)
+                Text("Resized and cropped for display").font(.caption2).foregroundStyle(Theme.secondary)
+            }
+        }
+        .task(id: current) {
+            asset = nil; loadedRequest = nil
+            guard let lookup = current.lookup else { return }
+            let loaded = await ArtworkLoader.shared.loadArtist(lookup, directory: current.directory, allowNetwork: current.network)
+            guard !Task.isCancelled else { return }
+            asset = loaded; loadedRequest = current
+        }
+        .onDisappear { asset = nil; loadedRequest = nil }
     }
 }
 
